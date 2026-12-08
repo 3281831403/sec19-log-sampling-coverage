@@ -1,15 +1,16 @@
-"""Log sampling plan (current build).
+"""Log sampling plan.
 
-Every stream stores its own sampling level in one byte.  This is exact and easy
-to reason about, but the plan is replicated to every collector, and at fleet
-scale the byte count is roughly the stream count.
+Each stream either keeps everything (rate 1.0) or nothing (rate 0.0).
+Selection is a greedy knapsack: streams are taken in order of anomaly weight
+per unit volume (highest "value for the ingest quota" first) as long as the
+ingest quota allows.  Chosen streams are stored as a bitmap, so the plan costs
+one bit per stream instead of one byte per stream: 512 streams -> 67 bytes.
 """
 
 from __future__ import annotations
 
 _MAGIC = b"LS0"
 _QUOTA = 0.55
-_LADDER = (0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0)
 
 
 def fit(samples):
@@ -29,37 +30,37 @@ def fit(samples):
         range(count),
         key=lambda i: (-(weights_list[i] / volumes_list[i]) if volumes_list[i] else 0.0, i),
     )
-    levels = [0] * count
+    bitmap = bytearray((count + 7) // 8)
     remaining = capacity
     for index in order:
         volume = volumes_list[index]
         if volume <= 0 or remaining <= 0.0:
             continue
-        chosen = 0
-        for level in (1, 2, 3):
-            if _LADDER[level] * volume <= remaining + 1e-9:
-                chosen = level
-        levels[index] = chosen
-        remaining -= _LADDER[chosen] * volume
-    return {"levels": levels}
+        if volume <= remaining + 1e-9:
+            bitmap[index >> 3] |= 1 << (index & 7)
+            remaining -= volume
+    return {"bitmap": bytes(bitmap)}
 
 
 def score(model, queries):
-    levels = model["levels"]
+    bitmap = model["bitmap"]
     out = []
     for q in queries:
         index = int(q["stream"])
-        level = levels[index] if 0 <= index < len(levels) else 0
-        out.append(_LADDER[level])
+        if index < 0 or (index >> 3) >= len(bitmap):
+            out.append(0.0)
+        elif bitmap[index >> 3] & (1 << (index & 7)):
+            out.append(1.0)
+        else:
+            out.append(0.0)
     return out
 
 
 def serialize(model):
-    levels = model["levels"]
-    return _MAGIC + bytes(bytearray(levels))
+    return _MAGIC + model["bitmap"]
 
 
 def deserialize(data):
     if not data.startswith(_MAGIC):
         raise ValueError("bad sampling plan")
-    return {"levels": list(data[len(_MAGIC):])}
+    return {"bitmap": data[len(_MAGIC):]}
